@@ -662,7 +662,7 @@ func (h *Handler) reconfigure(w http.ResponseWriter, r *http.Request) {
 		Mask: net.CIDRMask(8, 32),
 	}
 
-	if !network.Contains(net.IP(ap.Addr().AsSlice())) {
+	if !ap.Addr().IsLoopback() && !ap.Addr().IsPrivate() && !network.Contains(net.IP(ap.Addr().AsSlice())) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -677,14 +677,26 @@ func (h *Handler) reconfigure(w http.ResponseWriter, r *http.Request) {
 	every, _ := time.ParseDuration(body.Every)
 
 	if gr, ok := h.ctrl.getter.(*GRGetter); ok {
-		gql := gr.gql.(*batchedgqlclient)
-		if body.BatchSize > 0 {
-			gql.batchSize = body.BatchSize
-			Log(ctx).Warn("set batch size", "size", body.BatchSize)
+		if gql, ok := gr.gql.(*batchedgqlclient); ok {
+			if body.BatchSize > 0 {
+				gql.batchSize = body.BatchSize
+				Log(ctx).Warn("set batch size", "size", body.BatchSize)
+			}
+			if every > 0 {
+				gql.every = every
+				Log(ctx).Warn("set gql sleep", "every", every)
+			}
 		}
-		if every > 0 {
-			gql.every = every
-			Log(ctx).Warn("set gql sleep", "every", every)
+	} else if hc, ok := h.ctrl.getter.(*HCGetter); ok {
+		if gql, ok := hc.gql.(*batchedgqlclient); ok {
+			if body.BatchSize > 0 {
+				gql.batchSize = body.BatchSize
+				Log(ctx).Warn("set batch size", "size", body.BatchSize)
+			}
+			if every > 0 {
+				gql.every = every
+				Log(ctx).Warn("set gql sleep", "every", every)
+			}
 		}
 	}
 

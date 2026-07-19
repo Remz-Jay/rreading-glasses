@@ -34,6 +34,9 @@ type batchedgqlclient struct {
 	every     time.Duration  // every controls how often requests are flushed.
 	metrics   *gqlMetrics    // metrics tracks batches and queries sent.
 
+	netMu   sync.Mutex
+	lastReq time.Time
+
 	wrapped graphql.Client
 }
 
@@ -119,10 +122,55 @@ func (c *batchedgqlclient) flush(ctx context.Context) {
 	// Issue the request in a separate goroutine so we can continue to
 	// accumulate queries without needing to wait for the network call.
 	go func(batch batchedQuery) {
-		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 		defer cancel()
 
-		err := c.wrapped.MakeRequest(ctx, req, resp)
+		c.netMu.Lock()
+		defer c.netMu.Unlock()
+
+		var err error
+		backoff := 3 * time.Second
+		for attempt := 0; attempt < 6; attempt++ {
+			if elapsed := time.Since(c.lastReq); elapsed < c.every {
+				time.Sleep(c.every - elapsed)
+			}
+
+			if attempt > 0 {
+				Log(ctx).Warn("retrying query after rate limit/transient error", "attempt", attempt, "backoff", backoff, "count", len(batch.subscribers), "prevErr", err)
+				time.Sleep(backoff)
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+
+			err = c.wrapped.MakeRequest(ctx, req, resp)
+			c.lastReq = time.Now()
+			if err == nil && (resp == nil || len(resp.Errors) == 0) {
+				break
+			}
+
+			isRetryable := false
+			if err != nil {
+				errStr := strings.ToLower(err.Error())
+				if strings.Contains(errStr, "429") || strings.Contains(errStr, "too many requests") || strings.Contains(errStr, "top_level_limit") || strings.Contains(errStr, "500") || strings.Contains(errStr, "502") || strings.Contains(errStr, "503") || strings.Contains(errStr, "504") || strings.Contains(errStr, "connection reset") || strings.Contains(errStr, "eof") {
+					isRetryable = true
+				}
+			}
+			if !isRetryable && resp != nil && len(resp.Errors) > 0 {
+				for _, e := range resp.Errors {
+					msg := strings.ToLower(e.Message)
+					if strings.Contains(msg, "429") || strings.Contains(msg, "too many requests") || strings.Contains(msg, "top_level_limit") {
+						isRetryable = true
+						break
+					}
+				}
+			}
+
+			if !isRetryable {
+				break
+			}
+		}
 
 		// Extract any field-level errors, and return them to their
 		// subscribers. We can ignore the top-level err in this case, because
